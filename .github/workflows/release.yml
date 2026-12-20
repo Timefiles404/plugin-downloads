@@ -1,0 +1,120 @@
+name: Release downloads
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v3.0.1)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: vantaloom-official-plugins/plugin-downloads
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: vantaloom-official-plugins/plugin-downloads
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Vantaloom/Vantaloom-plugins
+          ref: 062ff5e225dcb86d21d9283615db2baaf71b12f5
+          path: Vantaloom-ui
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+
+      - name: Run unit tests
+        run: |
+          go mod tidy
+          go test ./...
+
+      - name: Build 6-platform binaries and manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          mkdir -p dist-release
+          TARGETS=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+            "windows arm64"
+          )
+          for pair in "${TARGETS[@]}"; do
+            read -r OS ARCH <<< "$pair"
+            EXT=""
+            if [ "$OS" = "windows" ]; then EXT=".exe"; fi
+            RAW="dist-release/raw-${OS}-${ARCH}vantaloom-builtin-downloads${EXT}"
+            CGO_ENABLED=0 GOOS="$OS" GOARCH="$ARCH" go build -trimpath -ldflags "-s -w" -o "$RAW" .
+            SHA=$(sha256sum "$RAW" | awk '{print $1}')
+            SHORT="${SHA:0:12}"
+            ASSET="${OS}-${ARCH}-vantaloom-builtin-downloads-${VER}-${SHORT}${EXT}"
+            mv "$RAW" "dist-release/${ASSET}"
+            echo "Built ${ASSET} (${SHA})"
+          done
+
+          python3 - "$TAG" "$VER" <<'PY'
+          import hashlib, json, os, sys
+          tag, ver = sys.argv[1], sys.argv[2]
+          with open("plugin.json", "r", encoding="utf-8") as f:
+              pjson = json.load(f)
+          pjson["version"] = ver
+          targets = {}
+          sums = []
+          for plat in ["darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64", "windows-amd64", "windows-arm64"]:
+              ext = ".exe" if plat.startswith("windows-") else ""
+              prefix = f"{plat}-vantaloom-builtin-downloads-{ver}-"
+              matches = [n for n in os.listdir("dist-release") if n.startswith(prefix) and n.endswith(ext)]
+              if len(matches) != 1:
+                  raise SystemExit(f"Expected 1 asset for {plat}, got {matches}")
+              asset = matches[0]
+              full = os.path.join("dist-release", asset)
+              h = hashlib.sha256(open(full, "rb").read()).hexdigest()
+              sz = os.path.getsize(full)
+              targets[plat] = {
+                  "name": f"vantaloom-builtin-downloads{ext}",
+                  "assetName": asset,
+                  "sha256": h,
+                  "sizeBytes": sz,
+              }
+              sums.append(f"{h}  {asset}")
+          manifest = {
+              "pluginId": "builtin.downloads",
+              "dirName": "downloads",
+              "version": ver,
+              "artifactRepo": "Vantaloom/plugin-downloads",
+              "artifactReleaseTag": tag,
+              "pluginJson": pjson,
+              "targets": targets,
+          }
+          with open("dist-release/downloads-release-manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          with open("dist-release/SHA256SUMS.txt", "w", encoding="utf-8") as f:
+              f.write("\n".join(sums) + "\n")
+          PY
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "downloads ${{ inputs.tag || github.ref_name }}"
+          files: |
+            vantaloom-official-plugins/plugin-downloads/dist-release/*
