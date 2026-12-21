@@ -94,12 +94,13 @@ type partSegmentSpec struct {
 }
 
 type partSidecarManifest struct {
-	URL          string            `json:"url"`
-	ETag         string            `json:"etag,omitempty"`
-	LastModified string            `json:"lastModified,omitempty"`
-	TotalBytes   int64             `json:"totalBytes"`
-	Segmented    bool              `json:"segmented"`
-	Segments     []partSegmentSpec `json:"segments,omitempty"`
+	ExpectedSHA256 string            `json:"expectedSha256,omitempty"`
+	URL            string            `json:"url"`
+	ETag           string            `json:"etag,omitempty"`
+	LastModified   string            `json:"lastModified,omitempty"`
+	TotalBytes     int64             `json:"totalBytes"`
+	Segmented      bool              `json:"segmented"`
+	Segments       []partSegmentSpec `json:"segments,omitempty"`
 }
 
 type liveJob struct {
@@ -107,6 +108,7 @@ type liveJob struct {
 	task         persistedTask
 	gen          uint64
 	cancelRun    context.CancelFunc
+	workerActive bool // remain true until the cancelled worker closes its files
 	downloaded   atomic.Int64
 	lastSampleB  atomic.Int64
 	ewmaSpeedBps atomic.Int64
@@ -213,12 +215,16 @@ func (h *Handler) jobToProto(j *liveJob) *dlv1.DownloadTask {
 }
 
 func loadSidecarManifest(manifestPath, expectedURL string) (partSidecarManifest, bool) {
+	return loadMatchingManifest(manifestPath, expectedURL, "")
+}
+func loadMatchingManifest(manifestPath, expectedURL, expectedSHA string) (partSidecarManifest, bool) {
 	rawM, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return partSidecarManifest{}, false
 	}
 	var m partSidecarManifest
-	if json.Unmarshal(rawM, &m) != nil || m.URL != expectedURL {
+	if json.Unmarshal(rawM, &m) != nil || (m.ExpectedSHA256 != "" && m.ExpectedSHA256 != expectedSHA && expectedSHA != "") ||
+		(m.URL != expectedURL && !(len(expectedSHA) == 64 && expectedSHA == m.ExpectedSHA256)) {
 		return partSidecarManifest{}, false
 	}
 	return m, true

@@ -24,10 +24,11 @@ func (h *Handler) tryDispatchLocked() {
 			continue
 		}
 		j.mu.Lock()
-		if dlv1.DownloadTaskStatus(j.task.Status) != dlv1.DownloadTaskStatus_DOWNLOAD_TASK_STATUS_QUEUED {
+		if j.workerActive || dlv1.DownloadTaskStatus(j.task.Status) != dlv1.DownloadTaskStatus_DOWNLOAD_TASK_STATUS_QUEUED {
 			j.mu.Unlock()
 			continue
 		}
+		j.workerActive = true
 		j.gen++
 		capturedGen := j.gen
 		runCtx, cancel := context.WithCancel(context.Background())
@@ -44,6 +45,13 @@ func (h *Handler) tryDispatchLocked() {
 func (h *Handler) executeJob(ctx context.Context, j *liveJob, capturedGen uint64) {
 	defer func() {
 		h.mu.Lock()
+		j.mu.Lock()
+		j.workerActive = false
+		if j.cancelRun != nil {
+			j.cancelRun()
+			j.cancelRun = nil
+		}
+		j.mu.Unlock()
 		h.activeCount = max(0, h.activeCount-1)
 		h.persistStateLocked()
 		h.tryDispatchLocked()
@@ -93,7 +101,7 @@ func (h *Handler) executeJob(ctx context.Context, j *liveJob, capturedGen uint64
 	// 2. Validate existing `.part.json` sidecar manifest (`ETag`, `Last-Modified`, `TotalBytes`).
 	// If missing or mismatched (remote file changed!), wipe partial `.part*` files and restart cleanly from byte 0!
 	manifestPath := destPath + ".part.json"
-	manifest, hasManifest := loadSidecarManifest(manifestPath, rawURL)
+	manifest, hasManifest := loadMatchingManifest(manifestPath, rawURL, expectedSHA)
 	if hasManifest && !validateResumeManifest(manifest, probeInfo) {
 		cleanupPartFiles(destPath)
 		j.downloaded.Store(0)
@@ -109,11 +117,12 @@ func (h *Handler) executeJob(ctx context.Context, j *liveJob, capturedGen uint64
 
 		segmented := resumable && totalBytes >= segmentMinBytes && requestedThreads > 1
 		manifest = partSidecarManifest{
-			URL:          rawURL,
-			ETag:         probeInfo.etag,
-			LastModified: probeInfo.lastModified,
-			TotalBytes:   totalBytes,
-			Segmented:    segmented,
+			ExpectedSHA256: expectedSHA,
+			URL:            rawURL,
+			ETag:           probeInfo.etag,
+			LastModified:   probeInfo.lastModified,
+			TotalBytes:     totalBytes,
+			Segmented:      segmented,
 		}
 		if segmented {
 			base := totalBytes / int64(requestedThreads)

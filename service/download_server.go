@@ -367,6 +367,15 @@ func (h *Handler) StartDownload(
 		UpdatedAtUnixMs: nowMs,
 	}
 
+	if pt.Origin != nil && pt.Origin.CallerPluginID == "kernel.bootstrap" && len(pt.ExpectedSHA256) == 64 {
+		if job, err := h.reuseBootstrap(pt, filepath.Join(destDir, fname)); err != nil {
+			return nil, err
+		} else if job != nil {
+			h.bumpAndBroadcast()
+			meta, _, _ := h.snapshotProto()
+			return connect.NewResponse(&dlv1.StartDownloadResponse{Resource: meta, Task: h.jobToProto(job)}), nil
+		}
+	}
 	job := &liveJob{task: pt}
 
 	h.mu.Lock()
